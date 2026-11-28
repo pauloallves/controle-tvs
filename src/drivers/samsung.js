@@ -12,7 +12,24 @@
 //   forgetPairing()              apaga o token salvo
 //   onApps / onLog               callbacks opcionais (lista de apps e log de diagnóstico)
 
-import { get as getStored, set as setStored, remove as removeStored } from '../store.js'
+// armazenamento local simples (não depende de outros arquivos)
+const getStored = (k) => {
+  try {
+    return localStorage.getItem(k) || ''
+  } catch {
+    return ''
+  }
+}
+const setStored = (k, v) => {
+  try {
+    localStorage.setItem(k, v)
+  } catch {}
+}
+const removeStored = (k) => {
+  try {
+    localStorage.removeItem(k)
+  } catch {}
+}
 import { createSocket, OPEN, CONNECTING, discoverSamsungTvs, isNative, rest, wakeTv } from '../transport.js'
 
 // Nome mostrado na TV. O navegador (iPhone) usa um nome diferente do app Android: a TV guarda um

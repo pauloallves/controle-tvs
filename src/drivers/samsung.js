@@ -12,9 +12,12 @@
 //   forgetPairing()              apaga o token salvo
 //   onApps / onLog               callbacks opcionais (lista de apps e log de diagnóstico)
 
+import { get as getStored, set as setStored, remove as removeStored } from '../store.js'
 import { createSocket, OPEN, CONNECTING, discoverSamsungTvs, isNative, rest, wakeTv } from '../transport.js'
 
-const APP_NAME = 'Controle TV'
+// Nome mostrado na TV. O navegador (iPhone) usa um nome diferente do app Android: a TV guarda um
+// pareamento por nome, e reinstalar o APK invalidaria o token do iPhone se os nomes fossem iguais.
+const appName = () => (isNative() ? 'Controle TV' : 'Controle TV (iPhone)')
 const TOKEN_KEY = 'tv_token_samsung'
 
 // Busca automática (só funciona no app Android; no navegador devolve lista vazia).
@@ -90,13 +93,7 @@ const APP_NAMES = {
   www: /^internet$|samsung internet|navegador|browser|^web/i,
 }
 
-const load = (k) => {
-  try {
-    return localStorage.getItem(k) || null
-  } catch {
-    return null
-  }
-}
+const load = (k) => getStored(k) || null
 
 const MAX_RETRIES = 6
 
@@ -141,7 +138,7 @@ export class SamsungDriver {
   _open() {
     const secure = this.tryPort === 8002
     const proto = secure ? 'wss' : 'ws'
-    let url = `${proto}://${this.ip}:${this.tryPort}/api/v2/channels/samsung.remote.control?name=${b64(APP_NAME)}`
+    let url = `${proto}://${this.ip}:${this.tryPort}/api/v2/channels/samsung.remote.control?name=${b64(appName())}`
     if (this.token) url += `&token=${this.token}`
 
     this.onStatus('connecting', `Conectando (${this.tryPort})...`)
@@ -196,15 +193,23 @@ export class SamsungDriver {
         const t = msg.data && msg.data.token
         if (t) {
           this.token = String(t)
-          try {
-            localStorage.setItem(TOKEN_KEY, this.token)
-          } catch {}
+          setStored(TOKEN_KEY, this.token)
         }
         this.retries = 0
+        this.retriedWithoutToken = false
         this.onStatus('connected', 'Conectado')
         this._requestApps()
         this._learnMac()
       } else if (msg.event === 'ms.channel.unauthorized') {
+        if (this.token && !this.retriedWithoutToken) {
+          // token antigo recusado: apaga e tenta de novo pedindo um pareamento novo
+          this.retriedWithoutToken = true
+          this._log('token recusado: pedindo novo pareamento')
+          this.token = null
+          removeStored(TOKEN_KEY)
+          this.reconnect()
+          return
+        }
         this.onStatus('error', 'A TV recusou a conexão. Aceite o pedido na TV.')
       } else if (msg.event === 'ms.channel.timeOut') {
         this.onStatus('error', 'Tempo esgotado esperando a autorização na TV.')
@@ -483,8 +488,6 @@ export class SamsungDriver {
 
   forgetPairing() {
     this.token = null
-    try {
-      localStorage.removeItem(TOKEN_KEY)
-    } catch {}
+    removeStored(TOKEN_KEY)
   }
 }

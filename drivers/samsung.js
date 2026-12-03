@@ -12,9 +12,41 @@
 //   forgetPairing()              apaga o token salvo
 //   onApps / onLog               callbacks opcionais (lista de apps e log de diagnóstico)
 
-import { createSocket, OPEN, CONNECTING, discoverSamsungTvs, isNative, rest } from '../transport.js'
+// armazenamento local simples (não depende de outros arquivos)
+const getStored = (k) => {
+  try {
+    return localStorage.getItem(k) || ''
+  } catch {
+    return ''
+  }
+}
+const setStored = (k, v) => {
+  try {
+    localStorage.setItem(k, v)
+  } catch {}
+}
+const removeStored = (k) => {
+  try {
+    localStorage.removeItem(k)
+  } catch {}
+}
+import { createSocket, OPEN, CONNECTING, discoverSamsungTvs, isNative, rest, wakeTv } from '../transport.js'
 
-const APP_NAME = 'Controle TV'
+// Nome mostrado na TV. O navegador (iPhone) usa um nome diferente do app Android: a TV guarda um
+// pareamento por nome, e reinstalar o APK invalidaria o token do iPhone se os nomes fossem iguais.
+const NAME_KEY = 'tv_web_name_seed'
+const newSeed = () => Math.random().toString(36).slice(2, 6)
+const webSeed = () => {
+  let v = getStored(NAME_KEY)
+  if (!v) {
+    v = newSeed()
+    setStored(NAME_KEY, v)
+  }
+  return v
+}
+// Se a TV tiver marcado o nome como negado, um nome novo é tratado como aparelho novo.
+const rotateWebSeed = () => setStored(NAME_KEY, newSeed())
+const appName = () => (isNative() ? 'Controle TV' : `Controle TV (iPhone ${webSeed()})`)
 const TOKEN_KEY = 'tv_token_samsung'
 
 // Busca automática (só funciona no app Android; no navegador devolve lista vazia).
@@ -46,7 +78,8 @@ const KEYS = {
   INFO: 'KEY_INFO',
   MORE: 'KEY_MORE', // botão "123": abre o painel de números/cores na tela da TV
   VOICE: 'KEY_VOICE', // microfone: abre o assistente de voz (o áudio vem do controle, não do app)
-  BIXBY: 'KEY_BIXBY', // alternativa ao KEY_VOICE em algumas TVs
+  MIC: 'KEY_MIC', // variações do botão de voz; qual funciona depende do modelo (teste na gaveta)
+  BIXBY: 'KEY_BIXBY',
   RED: 'KEY_RED',
   GREEN: 'KEY_GREEN',
   YELLOW: 'KEY_YELLOW',
@@ -61,8 +94,17 @@ const APPS = {
   youtube: { ids: ['111299001912'], type: 'DEEP_LINK' },
   prime: { ids: ['3201910019365', '3201910019354'], type: 'DEEP_LINK' },
   disney: { ids: ['3201901017640'], type: 'DEEP_LINK' },
-  // Globoplay: ID numérico de listas da comunidade; org.tizen.globoplayapp apareceu em outra TV.
-  globo: { ids: ['3201908019022', 'org.tizen.globoplayapp'], type: 'DEEP_LINK' },
+  // Microfone: abre a Alexa (IDs lidos da AU8000 com sdb). O REST deu 404 no teste; o WebSocket é tentado a seguir.
+  alexa: {
+    ids: ['AQKO41xyKP.AmazonAlexa', 'com.samsung.tv.alexa-fullscreen-app'],
+    type: 'DEEP_LINK',
+  },
+  // Globoplay: IDs lidos da própria AU8000 (sdb shell 0 applist). O "Globoplay web" é o
+  // app do Smart Hub; os outros são reserva (o numérico de listas da comunidade deu 404).
+  globo: {
+    ids: ['LnLzvqrcEY.globo', 'org.tizen.globoplayaria', 'org.tizen.globoplayapp', '3201908019022'],
+    type: 'DEEP_LINK',
+  },
   // Navegador (Samsung Internet). IDs de listas da comunidade, ainda sem confirmação na
   // AU8000: os numéricos são o app web; org.tizen.browser deu 404 na API HTTP da TV
   // (fica só como última tentativa pelo WebSocket, em modo nativo).
@@ -80,13 +122,7 @@ const APP_NAMES = {
   www: /^internet$|samsung internet|navegador|browser|^web/i,
 }
 
-const load = (k) => {
-  try {
-    return localStorage.getItem(k) || null
-  } catch {
-    return null
-  }
-}
+const load = (k) => getStored(k) || null
 
 const MAX_RETRIES = 6
 
@@ -131,7 +167,7 @@ export class SamsungDriver {
   _open() {
     const secure = this.tryPort === 8002
     const proto = secure ? 'wss' : 'ws'
-    let url = `${proto}://${this.ip}:${this.tryPort}/api/v2/channels/samsung.remote.control?name=${b64(APP_NAME)}`
+    let url = `${proto}://${this.ip}:${this.tryPort}/api/v2/channels/samsung.remote.control?name=${b64(appName())}`
     if (this.token) url += `&token=${this.token}`
 
     this.onStatus('connecting', `Conectando (${this.tryPort})...`)
@@ -167,12 +203,16 @@ export class SamsungDriver {
       } catch {
         return
       }
-      if (msg.event === 'ed.installedApp.get') {
-        const list = msg.data && msg.data.data
-        this._log(`← apps instalados: ${Array.isArray(list) ? list.length : '?'}`)
-        if (Array.isArray(list)) {
-          this.apps = list
-          if (this.onApps) this.onApps(list)
+      // Lista de apps: "installedApp" (TVs mais antigas) e "edenApp" (apps do Smart Hub, TVs 2020+).
+      if (msg.event === 'ed.installedApp.get' || msg.event === 'ed.edenApp.get') {
+        const raw = msg.data && msg.data.data
+        const list = Array.isArray(raw) ? raw : raw && Array.isArray(raw.apps) ? raw.apps : null
+        this._log(`← ${msg.event}: ${list ? list.length + ' apps' : 'formato inesperado'}`)
+        if (list) {
+          const byId = new Map(this.apps.map((a) => [String(a.appId), a]))
+          for (const a of list) if (a && a.appId != null) byId.set(String(a.appId), a)
+          this.apps = [...byId.values()]
+          if (this.onApps) this.onApps(this.apps)
         }
         return
       }
@@ -182,15 +222,38 @@ export class SamsungDriver {
         const t = msg.data && msg.data.token
         if (t) {
           this.token = String(t)
-          try {
-            localStorage.setItem(TOKEN_KEY, this.token)
-          } catch {}
+          setStored(TOKEN_KEY, this.token)
         }
         this.retries = 0
+        this.retriedWithoutToken = false
+        this.renamed = false
         this.onStatus('connected', 'Conectado')
         this._requestApps()
+        this._learnMac()
       } else if (msg.event === 'ms.channel.unauthorized') {
-        this.onStatus('error', 'A TV recusou a conexão. Aceite o pedido na TV.')
+        if (this.token && !this.retriedWithoutToken) {
+          // token antigo recusado: apaga e tenta de novo pedindo um pareamento novo
+          this.retriedWithoutToken = true
+          this._log('token recusado: pedindo novo pareamento')
+          this.token = null
+          removeStored(TOKEN_KEY)
+          this.reconnect()
+          return
+        }
+        if (!isNative() && !this.renamed) {
+          // a TV nem mostrou o pedido: o nome pode estar na lista de negados; tenta com um nome novo
+          this.renamed = true
+          this._log('TV recusou sem pedir: tentando com um nome novo')
+          rotateWebSeed()
+          this.token = null
+          removeStored(TOKEN_KEY)
+          this.reconnect()
+          return
+        }
+        this.onStatus(
+          'error',
+          'A TV recusou a conexão. Na TV: Configurações › Geral › Gerenciador de dispositivos externos › Gerenciador de conexão de dispositivos › apague os aparelhos "Controle TV" e tente de novo.'
+        )
       } else if (msg.event === 'ms.channel.timeOut') {
         this.onStatus('error', 'Tempo esgotado esperando a autorização na TV.')
       }
@@ -267,9 +330,59 @@ export class SamsungDriver {
     return true
   }
 
+  // Guarda o MAC da TV (necessário para o Wake-on-LAN); só no app Android, com a TV ligada.
+  async _learnMac() {
+    if (!isNative() || !this.ip) return
+    const ip = this.ip
+    const r = await rest('GET', `http://${ip}:8001/api/v2/`)
+    if (r.status !== 200) return
+    try {
+      const mac = JSON.parse(r.body).device.wifiMac
+      if (/^([0-9a-f]{2}[:-]){5}[0-9a-f]{2}$/i.test(mac || '')) {
+        localStorage.setItem(`tv_mac_${ip}`, mac)
+      }
+    } catch {}
+  }
+
+  // Liga a TV em espera por Wake-on-LAN e volta a conectar quando ela acordar.
+  async _wake() {
+    let mac = null
+    try {
+      mac = localStorage.getItem(`tv_mac_${this.ip}`)
+    } catch {}
+    if (!isNative()) {
+      this._log('ligar por WoL só funciona no app Android')
+      return false
+    }
+    if (!mac) {
+      this._log('MAC da TV ainda desconhecido: conecte uma vez com a TV ligada')
+      return false
+    }
+    const sent = await wakeTv(mac, this.ip)
+    this._log(`Wake-on-LAN enviado (${sent} pacotes)`)
+    if (!sent) return false
+    this.onStatus('connecting', 'Ligando a TV...')
+    // a TV leva alguns segundos para acordar; reconecta algumas vezes
+    this.retries = 0
+    clearTimeout(this.retryTimer)
+    this.retryTimer = setTimeout(() => {
+      if (this.closedByUser || this.ready) return
+      this.lastKick = 0
+      this.reconnect()
+    }, 5000)
+    return true
+  }
+
   key(name) {
     const code = KEYS[name]
     if (!code) return false
+    // Power com a conexão caída: a TV pode estar em espera; tenta acordá-la pela rede.
+    if (name === 'POWER' && !this.ready) {
+      this._wake().then((ok) => {
+        if (!ok) this._kick()
+      })
+      return false
+    }
     return this._send({
       method: 'ms.remote.control',
       params: {
@@ -281,12 +394,39 @@ export class SamsungDriver {
     })
   }
 
+  // Digita um texto no campo que estiver aberto na TV (busca do YouTube, Netflix, etc.).
+  sendText(text) {
+    const t = String(text || '')
+    if (!t) return false
+    return this._send({
+      method: 'ms.remote.control',
+      params: {
+        Cmd: b64(t),
+        DataOfCmd: 'base64',
+        TypeOfRemote: 'SendInputString',
+      },
+    })
+  }
+
   _requestApps() {
     this._log('→ pedir lista de apps')
-    return this._send({
+    this.apps = []
+    this._send({
       method: 'ms.channel.emit',
       params: { data: '', event: 'ed.installedApp.get', to: 'host' },
     })
+    return this._send({
+      method: 'ms.channel.emit',
+      params: { data: '', event: 'ed.edenApp.get', to: 'host' },
+    })
+  }
+
+  // Teste manual de um ID de app (aba Diagnóstico).
+  launchId(id) {
+    const v = String(id || '').trim()
+    if (!v) return false
+    APPS.custom = { ids: [v], type: /^\d+$|^[A-Za-z0-9]{10}\./.test(v) ? 'DEEP_LINK' : 'NATIVE_LAUNCH' }
+    return this.launchApp('custom')
   }
 
   _launch(appId, actionType, meta) {
@@ -379,8 +519,9 @@ export class SamsungDriver {
     const other = def.type === 'DEEP_LINK' ? 'NATIVE_LAUNCH' : 'DEEP_LINK'
     let delay = 0
     for (const id of def.ids) {
-      // IDs numéricos são apps web (DEEP_LINK); nomes como org.tizen.browser são nativos
-      const type = /^\d+$/.test(id) ? def.type : 'NATIVE_LAUNCH'
+      // IDs numéricos e do tipo "LnLzvqrcEY.globo" são apps web (DEEP_LINK);
+      // nomes como org.tizen.browser são nativos
+      const type = /^\d+$|^[A-Za-z0-9]{10}\./.test(id) ? def.type : 'NATIVE_LAUNCH'
       setTimeout(() => this._launch(id, type, def.meta), delay)
       delay += 600
     }
@@ -390,8 +531,6 @@ export class SamsungDriver {
 
   forgetPairing() {
     this.token = null
-    try {
-      localStorage.removeItem(TOKEN_KEY)
-    } catch {}
+    removeStored(TOKEN_KEY)
   }
 }
